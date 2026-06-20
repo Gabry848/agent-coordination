@@ -49,7 +49,15 @@ def main() -> int:
         try:
             call(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
             tools = call(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-            assert len(tools["result"]["tools"]) == 7
+            tool_names = {tool["name"] for tool in tools["result"]["tools"]}
+            assert tool_names == {
+                "list_activities",
+                "upsert_activity",
+                "finish_activity",
+                "post_message",
+                "list_messages",
+                "check_conflicts",
+            }
             started = tool_result(
                 call(
                     proc,
@@ -58,20 +66,28 @@ def main() -> int:
                         "id": 3,
                         "method": "tools/call",
                         "params": {
-                            "name": "start_activity",
+                            "name": "upsert_activity",
                             "arguments": {
                                 "project": "demo",
                                 "agent": "agent-a",
-                                "title": "Edit auth",
+                                "status": "editing",
+                                "description": "Editing auth coordination path.",
                                 "areas": ["auth"],
                                 "files": ["src/auth.ts"],
-                                "steps": [{"name": "inspect", "status": "planning"}],
                             },
                         },
                     },
                 )
             )
             activity_id = started["activity"]["id"]
+            assert started["activity"]["project"] == "demo"
+            assert started["activity"]["agent"] == "agent-a"
+            assert started["activity"]["status"] == "editing"
+            assert started["activity"]["description"] == "Editing auth coordination path."
+            assert started["activity"]["areas"] == ["auth"]
+            assert started["activity"]["files"] == ["src/auth.ts"]
+            assert "title" not in started["activity"]
+            assert "summary" not in started["activity"]
             conflicts = tool_result(
                 call(
                     proc,
@@ -92,6 +108,7 @@ def main() -> int:
                 )
             )
             assert conflicts["level"] == "file_overlap"
+            assert conflicts["conflicting_activities"][0]["description"] == "Editing auth coordination path."
             message = tool_result(
                 call(
                     proc,
@@ -112,12 +129,62 @@ def main() -> int:
                 )
             )
             assert message["message"]["id"].startswith("msg_")
-            listed = tool_result(
+            assert message["message"]["project"] == "demo"
+            assert message["message"]["from_agent"] == "agent-b"
+            assert message["message"]["message"] == "Can I touch auth config after you finish?"
+            assert "severity" not in message["message"]
+            assert "data" not in message["message"]
+            assert "read_at" not in message["message"]
+            listed_messages = tool_result(
                 call(
                     proc,
                     {
                         "jsonrpc": "2.0",
                         "id": 6,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "list_messages",
+                            "arguments": {"project": "demo", "activity_id": activity_id},
+                        },
+                    },
+                )
+            )
+            assert listed_messages["count"] == 1
+            assert listed_messages["messages"][0]["id"] == message["message"]["id"]
+            assert "severity" not in listed_messages["messages"][0]
+            assert "data" not in listed_messages["messages"][0]
+            assert "read_at" not in listed_messages["messages"][0]
+            updated = tool_result(
+                call(
+                    proc,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "upsert_activity",
+                            "arguments": {
+                                "activity_id": activity_id,
+                                "project": "demo",
+                                "agent": "agent-a",
+                                "status": "testing",
+                                "description": "Testing auth coordination path.",
+                                "areas": ["auth", "tests"],
+                                "files": ["src/auth.ts", "test/auth.test.ts"],
+                            },
+                        },
+                    },
+                )
+            )
+            assert updated["activity"]["status"] == "testing"
+            assert updated["activity"]["description"] == "Testing auth coordination path."
+            assert updated["activity"]["areas"] == ["auth", "tests"]
+            listed = tool_result(
+                call(
+                    proc,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 8,
                         "method": "tools/call",
                         "params": {
                             "name": "list_activities",
@@ -127,25 +194,26 @@ def main() -> int:
                 )
             )
             assert listed["count"] == 1
+            assert listed["activities"][0]["description"] == "Testing auth coordination path."
             finished = tool_result(
                 call(
                     proc,
                     {
                         "jsonrpc": "2.0",
-                        "id": 7,
+                        "id": 9,
                         "method": "tools/call",
                         "params": {
                             "name": "finish_activity",
                             "arguments": {
                                 "activity_id": activity_id,
-                                "summary": "Auth edit completed",
-                                "changed_files": ["src/auth.ts"],
+                                "description": "Auth edit completed",
                             },
                         },
                     },
                 )
             )
             assert finished["activity"]["status"] == "done"
+            assert finished["activity"]["description"] == "Auth edit completed"
         finally:
             proc.terminate()
             proc.wait(timeout=5)

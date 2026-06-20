@@ -98,13 +98,10 @@ class CoordinationStore:
                 id TEXT PRIMARY KEY,
                 project TEXT NOT NULL,
                 agent TEXT NOT NULL,
-                title TEXT NOT NULL,
                 status TEXT NOT NULL,
-                summary TEXT NOT NULL DEFAULT '',
-                worktree TEXT,
-                branch TEXT,
-                priority TEXT NOT NULL DEFAULT 'normal',
-                eta_minutes INTEGER,
+                description TEXT NOT NULL DEFAULT '',
+                areas_json TEXT NOT NULL DEFAULT '[]',
+                files_json TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL,
@@ -122,11 +119,8 @@ class CoordinationStore:
                 from_agent TEXT NOT NULL,
                 to_agent TEXT,
                 to_activity_id TEXT,
-                severity TEXT NOT NULL DEFAULT 'info',
                 message TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                read_at TEXT,
-                data_json TEXT NOT NULL DEFAULT '{}'
+                created_at TEXT NOT NULL
             );
 
             CREATE INDEX IF NOT EXISTS idx_messages_project_created
@@ -135,7 +129,56 @@ class CoordinationStore:
                 ON messages(project, to_agent, to_activity_id);
             """
         )
+        self.migrate_activity_schema()
         self.conn.commit()
+
+    def migrate_activity_schema(self) -> None:
+        columns = self.activity_columns()
+        required_columns = {
+            "description": "TEXT NOT NULL DEFAULT ''",
+            "areas_json": "TEXT NOT NULL DEFAULT '[]'",
+            "files_json": "TEXT NOT NULL DEFAULT '[]'",
+            "data_json": "TEXT NOT NULL DEFAULT '{}'",
+        }
+        for name, definition in required_columns.items():
+            if name not in columns:
+                self.conn.execute(f"ALTER TABLE activities ADD COLUMN {name} {definition}")
+
+        columns = self.activity_columns()
+        if "summary" in columns:
+            self.conn.execute(
+                """
+                UPDATE activities
+                SET description = summary
+                WHERE description = '' AND summary IS NOT NULL AND summary != ''
+                """
+            )
+        if "title" in columns:
+            self.conn.execute(
+                """
+                UPDATE activities
+                SET description = title
+                WHERE description = '' AND title IS NOT NULL AND title != ''
+                """
+            )
+        if "areas_json" in columns or "files_json" in columns:
+            rows = self.conn.execute("SELECT id, data_json, areas_json, files_json FROM activities")
+            for row in rows:
+                data = load_json(row["data_json"], {})
+                updates: dict[str, str] = {}
+                if row["areas_json"] in {"", "[]"} and data.get("areas"):
+                    updates["areas_json"] = dump_json(as_str_list(data.get("areas")))
+                if row["files_json"] in {"", "[]"} and data.get("files"):
+                    updates["files_json"] = dump_json(as_str_list(data.get("files")))
+                if updates:
+                    assignments = ", ".join(f"{key} = ?" for key in updates)
+                    self.conn.execute(
+                        f"UPDATE activities SET {assignments} WHERE id = ?",
+                        list(updates.values()) + [row["id"]],
+                    )
+
+    def activity_columns(self) -> set[str]:
+        return {row["name"] for row in self.conn.execute("PRAGMA table_info(activities)")}
 
     def row_to_activity(self, row: sqlite3.Row, include_details: bool = False) -> dict[str, Any]:
         data = load_json(row["data_json"], {})
@@ -145,12 +188,10 @@ class CoordinationStore:
             "id": row["id"],
             "project": row["project"],
             "agent": row["agent"],
-            "title": row["title"],
             "status": "stale" if stale else row["status"],
-            "summary": row["summary"],
-            "areas": as_str_list(data.get("areas")),
-            "files": as_str_list(data.get("files")),
-            "eta_minutes": row["eta_minutes"],
+            "description": row["description"],
+            "areas": as_str_list(load_json(row["areas_json"], [])),
+            "files": as_str_list(load_json(row["files_json"], [])),
             "updated_at": row["updated_at"],
             "expires_at": row["expires_at"],
             "stale": stale,
@@ -158,16 +199,11 @@ class CoordinationStore:
         if include_details:
             activity.update(
                 {
-                    "worktree": row["worktree"],
-                    "branch": row["branch"],
-                    "priority": row["priority"],
                     "created_at": row["created_at"],
-                    "notes": data.get("notes", ""),
-                    "progress": data.get("progress", ""),
-                    "steps": data.get("steps", []),
-                    "data": data,
                 }
             )
+            if data:
+                activity["data"] = data
         return activity
 
     def list_activities(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -188,9 +224,8 @@ class CoordinationStore:
 
         activities: list[dict[str, Any]] = []
         for row in self.conn.execute(sql, params):
-            data = load_json(row["data_json"], {})
-            area_set = set(as_str_list(data.get("areas")))
-            file_set = set(as_str_list(data.get("files")))
+            area_set = set(as_str_list(load_json(row["areas_json"], [])))
+            file_set = set(as_str_list(load_json(row["files_json"], [])))
             if requested_areas and not (requested_areas & area_set):
                 continue
             if requested_files and not (requested_files & file_set):
@@ -206,108 +241,87 @@ class CoordinationStore:
 
         return {"activities": activities, "count": len(activities), "database": str(self.path)}
 
-    def start_activity(self, args: dict[str, Any]) -> dict[str, Any]:
-        project = required_text(args, "project")
-        agent = required_text(args, "agent")
-        title = required_text(args, "title")
-        status = compact_text(args.get("status"), "planning")
+    def upsert_activity(self, args: dict[str, Any]) -> dict[str, Any]:
+        activity_id = optional_text(args.get("activity_id"))
+        row = self.fetch_activity_row(activity_id) if activity_id else None
+        project = required_text(args, "project") if row is None else compact_text(args.get("project"), row["project"])
+        agent = required_text(args, "agent") if row is None else compact_text(args.get("agent"), row["agent"])
+        status = compact_text(args.get("status"), row["status"] if row else "planning")
         if status not in VALID_STATUSES:
             raise ValueError(f"Invalid status '{status}'. Use one of: {', '.join(sorted(VALID_STATUSES))}")
 
-        created_at = iso(now_utc())
+        description = compact_text(
+            args.get("description"),
+            row["description"] if row else compact_text(args.get("summary"), compact_text(args.get("title"))),
+        )
+        if not description:
+            description = compact_text(args.get("summary"), compact_text(args.get("title")))
+        previous_areas = load_json(row["areas_json"], []) if row else []
+        previous_files = load_json(row["files_json"], []) if row else []
+        areas = as_str_list(args.get("areas")) if "areas" in args else as_str_list(previous_areas)
+        files = as_str_list(args.get("files")) if "files" in args else as_str_list(previous_files)
+        created_at = row["created_at"] if row else iso(now_utc())
+        updated_at = iso(now_utc())
         ttl_minutes = int(args.get("ttl_minutes", 60))
         expires_at = iso(now_utc() + timedelta(minutes=max(5, ttl_minutes)))
-        data = {
-            "areas": as_str_list(args.get("areas")),
-            "files": as_str_list(args.get("files")),
-            "notes": compact_text(args.get("notes")),
-            "progress": compact_text(args.get("progress")),
-            "steps": args.get("steps", []),
-            "freeform": args.get("freeform", {}),
-        }
+        data = load_json(row["data_json"], {}) if row else {}
         extra_data = args.get("data")
         if isinstance(extra_data, dict):
             data.update(extra_data)
 
-        activity_id = short_id("act")
-        self.conn.execute(
-            """
-            INSERT INTO activities (
-                id, project, agent, title, status, summary, worktree, branch, priority,
-                eta_minutes, created_at, updated_at, expires_at, data_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                activity_id,
-                project,
-                agent,
-                title,
-                status,
-                compact_text(args.get("summary")),
-                optional_text(args.get("worktree")),
-                optional_text(args.get("branch")),
-                compact_text(args.get("priority"), "normal"),
-                optional_int(args.get("eta_minutes")),
-                created_at,
-                created_at,
-                expires_at,
-                dump_json(data),
-            ),
-        )
+        values = {
+            "id": activity_id or short_id("act"),
+            "project": project,
+            "agent": agent,
+            "status": status,
+            "description": description,
+            "areas_json": dump_json(areas),
+            "files_json": dump_json(files),
+            "created_at": created_at,
+            "updated_at": updated_at,
+            "expires_at": expires_at,
+            "data_json": dump_json(data),
+        }
+        columns = self.activity_columns()
+        if row is None:
+            legacy_values = {
+                "title": compact_text(args.get("title"), description),
+                "summary": compact_text(args.get("summary"), description),
+                "worktree": optional_text(args.get("worktree")),
+                "branch": optional_text(args.get("branch")),
+                "priority": compact_text(args.get("priority"), "normal"),
+                "eta_minutes": optional_int(args.get("eta_minutes")),
+            }
+            insert_values = {**values, **{k: v for k, v in legacy_values.items() if k in columns}}
+            names = list(insert_values)
+            placeholders = ", ".join("?" for _ in names)
+            self.conn.execute(
+                f"INSERT INTO activities ({', '.join(names)}) VALUES ({placeholders})",
+                [insert_values[name] for name in names],
+            )
+        else:
+            updates = {key: value for key, value in values.items() if key != "id"}
+            if "summary" in columns:
+                updates["summary"] = compact_text(args.get("summary"), description)
+            if "title" in columns and ("title" in args or not compact_text(row["title"])):
+                updates["title"] = compact_text(args.get("title"), description)
+            assignments = ", ".join(f"{key} = ?" for key in updates)
+            self.conn.execute(
+                f"UPDATE activities SET {assignments} WHERE id = ?",
+                list(updates.values()) + [values["id"]],
+            )
         self.conn.commit()
-        activity = self.get_activity(activity_id, include_details=True)
+        activity = self.get_activity(values["id"], include_details=True)
         conflicts = self.check_conflicts(
             {
                 "project": project,
                 "requester_agent": agent,
-                "areas": data["areas"],
-                "files": data["files"],
-                "exclude_activity_id": activity_id,
+                "areas": areas,
+                "files": files,
+                "exclude_activity_id": values["id"],
             }
         )
         return {"activity": activity, "conflicts": conflicts}
-
-    def update_activity(self, args: dict[str, Any]) -> dict[str, Any]:
-        activity_id = required_text(args, "activity_id")
-        row = self.fetch_activity_row(activity_id)
-        data = load_json(row["data_json"], {})
-        updates: dict[str, Any] = {}
-
-        for key in ["title", "summary", "worktree", "branch", "priority"]:
-            if key in args:
-                updates[key] = compact_text(args.get(key))
-        if "status" in args:
-            status = compact_text(args.get("status"))
-            if status not in VALID_STATUSES:
-                raise ValueError(f"Invalid status '{status}'. Use one of: {', '.join(sorted(VALID_STATUSES))}")
-            updates["status"] = status
-        if "eta_minutes" in args:
-            updates["eta_minutes"] = optional_int(args.get("eta_minutes"))
-
-        for key in ["areas", "files"]:
-            if key in args:
-                data[key] = as_str_list(args.get(key))
-        for key in ["notes", "progress"]:
-            if key in args:
-                data[key] = compact_text(args.get(key))
-        if "steps" in args:
-            data["steps"] = args.get("steps", [])
-        if "freeform" in args:
-            data["freeform"] = args.get("freeform", {})
-        extra_data = args.get("data")
-        if isinstance(extra_data, dict):
-            data.update(extra_data)
-
-        ttl_minutes = int(args.get("ttl_minutes", 60))
-        updates["updated_at"] = iso(now_utc())
-        updates["expires_at"] = iso(now_utc() + timedelta(minutes=max(5, ttl_minutes)))
-        updates["data_json"] = dump_json(data)
-
-        assignments = ", ".join(f"{key} = ?" for key in updates)
-        values = list(updates.values()) + [activity_id]
-        self.conn.execute(f"UPDATE activities SET {assignments} WHERE id = ?", values)
-        self.conn.commit()
-        return {"activity": self.get_activity(activity_id, include_details=True)}
 
     def finish_activity(self, args: dict[str, Any]) -> dict[str, Any]:
         activity_id = required_text(args, "activity_id")
@@ -316,20 +330,16 @@ class CoordinationStore:
         row = self.fetch_activity_row(activity_id)
         data = load_json(row["data_json"], {})
         data["outcome"] = outcome
-        if "changed_files" in args:
-            data["changed_files"] = as_str_list(args.get("changed_files"))
-        if "notes" in args:
-            data["finish_notes"] = compact_text(args.get("notes"))
 
         updated_at = iso(now_utc())
-        summary = compact_text(args.get("summary"), row["summary"])
+        description = compact_text(args.get("description"), compact_text(args.get("summary"), row["description"]))
         self.conn.execute(
             """
             UPDATE activities
-            SET status = ?, summary = ?, updated_at = ?, expires_at = ?, data_json = ?
+            SET status = ?, description = ?, updated_at = ?, expires_at = ?, data_json = ?
             WHERE id = ?
             """,
-            (status, summary, updated_at, updated_at, dump_json(data), activity_id),
+            (status, description, updated_at, updated_at, dump_json(data), activity_id),
         )
         self.conn.commit()
         return {"activity": self.get_activity(activity_id, include_details=True)}
@@ -343,9 +353,8 @@ class CoordinationStore:
         self.conn.execute(
             """
             INSERT INTO messages (
-                id, project, from_agent, to_agent, to_activity_id, severity,
-                message, created_at, read_at, data_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                id, project, from_agent, to_agent, to_activity_id, message, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 message_id,
@@ -353,11 +362,8 @@ class CoordinationStore:
                 from_agent,
                 optional_text(args.get("to_agent")),
                 optional_text(args.get("to_activity_id")),
-                compact_text(args.get("severity"), "info"),
                 message,
                 created_at,
-                None,
-                dump_json(args.get("data", {})),
             ),
         )
         self.conn.commit()
@@ -380,7 +386,10 @@ class CoordinationStore:
                 clauses.append("to_agent = ?")
             params.append(agent)
         if activity_id:
-            clauses.append("(to_activity_id = ? OR to_activity_id IS NULL)")
+            if include_broadcast:
+                clauses.append("(to_activity_id = ? OR to_activity_id IS NULL)")
+            else:
+                clauses.append("to_activity_id = ?")
             params.append(activity_id)
         if "since" in args:
             clauses.append("created_at >= ?")
@@ -440,13 +449,11 @@ class CoordinationStore:
                 {
                     "activity_id": activity["id"],
                     "agent": activity["agent"],
-                    "title": activity["title"],
                     "status": activity["status"],
-                    "summary": activity["summary"],
+                    "description": activity["description"],
                     "level": level,
                     "area_overlap": area_overlap,
                     "file_overlap": file_overlap,
-                    "eta_minutes": activity["eta_minutes"],
                     "updated_at": activity["updated_at"],
                 }
             )
@@ -480,11 +487,8 @@ class CoordinationStore:
             "from_agent": row["from_agent"],
             "to_agent": row["to_agent"],
             "to_activity_id": row["to_activity_id"],
-            "severity": row["severity"],
             "message": row["message"],
             "created_at": row["created_at"],
-            "read_at": row["read_at"],
-            "data": load_json(row["data_json"], {}),
         }
 
     def recent_messages_for_activity(self, project: str, activity_id: str) -> list[dict[str, Any]]:
@@ -546,12 +550,11 @@ def recommendation_for(level: str, should_wait: bool) -> str:
 
 TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "list_activities": {
-        "description": "List active or completed activities for a project. Compact by default; set include_details for steps, notes, and recent messages.",
+        "description": "List active or completed activities for a project. Returns the compact activity shape by default.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project": {"type": "string"},
-                "worktree": {"type": "string"},
                 "areas": {"type": "array", "items": {"type": "string"}},
                 "files": {"type": "array", "items": {"type": "string"}},
                 "include_done": {"type": "boolean", "default": False},
@@ -562,83 +565,45 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "required": ["project"],
         },
     },
-    "start_activity": {
-        "description": "Declare that an agent is starting or reserving work on a project area.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "project": {"type": "string"},
-                "agent": {"type": "string"},
-                "title": {"type": "string"},
-                "summary": {"type": "string"},
-                "status": {"type": "string", "default": "planning"},
-                "worktree": {"type": "string"},
-                "branch": {"type": "string"},
-                "areas": {"type": "array", "items": {"type": "string"}},
-                "files": {"type": "array", "items": {"type": "string"}},
-                "eta_minutes": {"type": "integer"},
-                "ttl_minutes": {"type": "integer", "default": 60},
-                "priority": {"type": "string", "default": "normal"},
-                "notes": {"type": "string"},
-                "progress": {"type": "string"},
-                "steps": {"type": "array", "items": {"type": "object"}},
-                "freeform": {"type": "object"},
-                "data": {"type": "object"},
-            },
-            "required": ["project", "agent", "title"],
-        },
-    },
-    "update_activity": {
-        "description": "Update status, scope, files, progress, steps, notes, or flexible activity data.",
+    "upsert_activity": {
+        "description": "Create or update an activity using the central compact shape.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "activity_id": {"type": "string"},
-                "title": {"type": "string"},
-                "summary": {"type": "string"},
-                "status": {"type": "string"},
-                "worktree": {"type": "string"},
-                "branch": {"type": "string"},
+                "project": {"type": "string"},
+                "agent": {"type": "string"},
+                "status": {"type": "string", "default": "planning"},
+                "description": {"type": "string", "description": "Markdown or plain text activity description."},
                 "areas": {"type": "array", "items": {"type": "string"}},
                 "files": {"type": "array", "items": {"type": "string"}},
-                "eta_minutes": {"type": "integer"},
                 "ttl_minutes": {"type": "integer", "default": 60},
-                "priority": {"type": "string"},
-                "notes": {"type": "string"},
-                "progress": {"type": "string"},
-                "steps": {"type": "array", "items": {"type": "object"}},
-                "freeform": {"type": "object"},
-                "data": {"type": "object"},
             },
-            "required": ["activity_id"],
+            "required": ["project", "agent", "description"],
         },
     },
     "finish_activity": {
-        "description": "Close an activity as completed or abandoned and record final summary/files.",
+        "description": "Close an activity as completed or abandoned and optionally record a final description.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "activity_id": {"type": "string"},
                 "outcome": {"type": "string", "default": "completed"},
-                "summary": {"type": "string"},
-                "changed_files": {"type": "array", "items": {"type": "string"}},
-                "notes": {"type": "string"},
+                "description": {"type": "string"},
             },
             "required": ["activity_id"],
         },
     },
     "post_message": {
-        "description": "Post a short coordination message to a project, agent, or activity.",
+        "description": "Post a Markdown coordination message to a project, agent, or activity.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project": {"type": "string"},
                 "from_agent": {"type": "string"},
-                "message": {"type": "string"},
+                "message": {"type": "string", "description": "Markdown or plain text message body."},
                 "to_agent": {"type": "string"},
                 "to_activity_id": {"type": "string"},
-                "severity": {"type": "string", "default": "info"},
-                "data": {"type": "object"},
             },
             "required": ["project", "from_agent", "message"],
         },
@@ -727,10 +692,8 @@ class JsonRpcServer:
         try:
             if name == "list_activities":
                 result = self.store.list_activities(args)
-            elif name == "start_activity":
-                result = self.store.start_activity(args)
-            elif name == "update_activity":
-                result = self.store.update_activity(args)
+            elif name == "upsert_activity":
+                result = self.store.upsert_activity(args)
             elif name == "finish_activity":
                 result = self.store.finish_activity(args)
             elif name == "post_message":

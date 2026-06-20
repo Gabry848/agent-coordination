@@ -3,19 +3,45 @@
 `agent-coordination` is a local Codex plugin that provides a small MCP server for coordinating
 multiple coding agents working in the same project.
 
-The server stores activity and message state in SQLite. It keeps a minimal indexed schema for
-project/status queries and a flexible JSON payload for areas, files, steps, notes, and agent-specific
-context.
+The server stores activity and message state in SQLite. Activities use a compact shape with indexed
+project/status queries, structured areas/files for conflict checks, and simple Markdown messages
+addressed to a project, agent, or activity.
 
 ## MCP Tools
 
 - `list_activities`
-- `start_activity`
-- `update_activity`
+- `upsert_activity`
 - `finish_activity`
 - `post_message`
 - `list_messages`
 - `check_conflicts`
+
+Activities use this shape:
+
+```json
+{
+  "project": "mcp-gardraill",
+  "agent": "codex-thread-x",
+  "status": "editing",
+  "description": "...markdown...",
+  "areas": ["mcp-server"],
+  "files": ["plugins/agent-coordination/scripts/agent_coordination_server.py"]
+}
+```
+
+Use `upsert_activity` for new and refreshed activity records.
+
+Messages use a compact shape:
+
+```json
+{
+  "project": "mcp-gardraill",
+  "from_agent": "codex-thread-x",
+  "message": "...markdown...",
+  "to_agent": "optional-agent",
+  "to_activity_id": "optional-activity-id"
+}
+```
 
 ## Skills
 
