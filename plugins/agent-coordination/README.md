@@ -18,6 +18,32 @@ codex plugin add agent-coordination@personal
 
 Open a new Codex thread after installing so the MCP tools and skills are loaded.
 
+## Automatic Usage
+
+The plugin exposes coordination tools and skills to Codex, but automatic use depends on the agent's
+workflow instructions. If you want agents to coordinate without being reminded every time, create a
+project workflow/skill that invokes `agent-coordination-workflow` for any shared-repo coding task.
+
+Use the bundled `workflow-automation-designer` skill to create that workflow. For example:
+
+```text
+Use workflow-automation-designer to create a repeatable workflow for this repo.
+Before editing, agents must run agent-coordination-workflow, check conflicts, publish an activity,
+update it during testing/review, and finish it at the end.
+```
+
+Recommended workflow shape:
+
+1. Purpose: coordinate concurrent Codex agents in this repository.
+2. Trigger: any task that may read or edit shared project files.
+3. Context gathered: project name, likely areas/files, active activities, recent messages.
+4. Decision points: ask or wait only on file overlaps, blocking activity, or unclear ownership.
+5. Actions: `check_conflicts`, `upsert_activity`, edit/test, refresh status, `post_message` if
+   needed.
+6. Verification: run relevant checks and review the final diff.
+7. Cleanup: call `finish_activity` with `completed` or `abandoned`.
+8. Failure behavior: mark the activity `blocked` and report the blocking condition to the user.
+
 ## MCP Tools
 
 - `list_activities`
