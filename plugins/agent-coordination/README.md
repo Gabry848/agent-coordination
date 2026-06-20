@@ -1,11 +1,22 @@
 # Agent Coordination
 
-`agent-coordination` is a local Codex plugin that provides a small MCP server for coordinating
-multiple coding agents working in the same project.
+`agent-coordination` is a local Codex plugin for coordinating multiple coding agents working in the
+same project.
 
 The server stores activity and message state in SQLite. Activities use a compact shape with indexed
 project/status queries, structured areas/files for conflict checks, and simple Markdown messages
 addressed to a project, agent, or activity.
+
+## Quickstart
+
+From the repository root:
+
+```sh
+codex plugin marketplace add .agents/plugins
+codex plugin add agent-coordination@personal
+```
+
+Open a new Codex thread after installing so the MCP tools and skills are loaded.
 
 ## MCP Tools
 
@@ -67,3 +78,7 @@ ${TMPDIR:-/private/tmp}/agent-coordination/coordination.sqlite3
 ```sh
 python3 scripts/smoke_test.py
 ```
+
+## License
+
+MIT License. Copyright (c) 2026 Gabriele Cipriani.
