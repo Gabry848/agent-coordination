@@ -37,6 +37,23 @@ Keep the required fields clear and compact:
 Do not over-model. Put human-readable task context into `description`; use `areas` and `files` for
 querying and conflict checks.
 
+Use this Markdown shape for `description` unless the task is trivial:
+
+```md
+## Intent
+One sentence describing what this agent is doing.
+
+## Scope
+- Areas: area-a, area-b
+- Files: path/to/file.ext
+
+## State
+Current status, immediate next step, or blocking condition.
+```
+
+Keep `areas` and `files` duplicated as structured MCP arguments when known. They are for filtering
+and conflict checks; the Markdown is for humans and LLM context.
+
 ## Required Workflow
 
 1. Before editing, infer the likely `project`, `areas`, and known `files`.
@@ -57,8 +74,8 @@ Treat conflicts as soft coordination signals, not hard locks.
 - `area_overlap`: check details, message if unclear, and avoid overlapping files until scope is
   clear.
 - `same_project`: proceed carefully and keep the activity updated.
-- `stale`: mention the stale activity in notes and proceed unless the stale activity shows a clear
-  risk.
+- `stale`: mention the stale activity in your next `description` and proceed unless the stale
+  activity shows a clear risk.
 
 If you can safely do non-overlapping work first, do that instead of waiting.
 
@@ -82,6 +99,19 @@ Use concise Markdown or plain-text coordination messages with this shape:
 - `message`: Markdown or plain text body.
 - `to_agent`: optional target agent.
 - `to_activity_id`: optional target activity.
+
+Use this Markdown shape for `message` when asking for coordination:
+
+```md
+## Request
+The concrete coordination ask.
+
+## Context
+Why this matters and which files or areas are involved.
+
+## Needed
+The short answer or action needed from the other agent.
+```
 
 Message when you need to:
 

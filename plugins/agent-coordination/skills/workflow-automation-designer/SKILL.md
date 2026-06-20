@@ -121,8 +121,11 @@ Keep Git steps explicit:
 For workflows involving concurrent agents, include `agent-coordination`:
 
 - check active activities before editing,
-- start/update/finish activities,
-- use messages for handoff or conflict resolution,
+- use `upsert_activity` to declare or refresh compact activity state,
+- put human-readable task context in the activity `description` Markdown field,
+- keep `areas` and `files` structured for filtering and conflict checks,
+- use `post_message` with a Markdown `message` for handoff or conflict resolution,
+- use `finish_activity` when work is complete or abandoned,
 - use short wait cycles instead of long blind sleeps.
 
 ## Output Modes
